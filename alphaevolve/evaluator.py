@@ -280,7 +280,7 @@ def load_multi_year(
     # Try cache first
     if precompute:
         os.makedirs(cache_dir, exist_ok=True)
-        cache_path = os.path.join(cache_dir, f"precomp_{_cache_key(data_dirs, coins)}.pkl")
+        cache_path = os.path.join(cache_dir, f"precomp_v3_{_cache_key(data_dirs, coins)}.pkl")
         if os.path.exists(cache_path):
             t0 = time.time()
             with open(cache_path, "rb") as f:
@@ -290,13 +290,18 @@ def load_multi_year(
 
     result: Dict[str, List[dict]] = {}
     for data_dir in data_dirs:
+        # Derive era label from directory name (e.g. "data_y5/aligned" -> "data_y5")
+        parts = os.path.normpath(data_dir).split(os.sep)
+        era_label = next((p for p in reversed(parts) if p.startswith("data")), parts[-1])
         for coin in coins:
             path = os.path.join(data_dir, f"{coin}.csv")
             if not os.path.exists(path):
                 continue
             with open(path) as f:
                 for row in csv.DictReader(f):
-                    result.setdefault(coin, []).append(_parse_row(row))
+                    parsed = _parse_row(row)
+                    parsed["_era"] = era_label
+                    result.setdefault(coin, []).append(parsed)
 
     # Sort by timestamp
     for coin in result:
@@ -512,6 +517,7 @@ def generate_trades(
                 "pnl": pnl,
                 "month": month,
                 "bar_idx": idx,
+                "era": row.get("_era", "unknown"),
             })
             last_bar = idx
 
@@ -614,8 +620,77 @@ def compute_monthly_metrics(
 
 
 # ---------------------------------------------------------------------------
+# Per-era alpha computation
+# ---------------------------------------------------------------------------
+
+def compute_per_era_alpha(
+    trades: List[Dict[str, Any]],
+    baseline: Dict[str, Dict[str, float]] | None,
+) -> Dict[str, Dict[str, float]]:
+    """Compute per-era alpha statistics.
+
+    Groups trades by era, computes per-trade alpha, returns t-stat per era.
+    Returns {era: {alpha_t_stat, n_trades, alpha_mean, n_months}}.
+    """
+    era_trades: Dict[str, List[float]] = {}
+    era_months: Dict[str, set] = {}
+    for t in trades:
+        era = t.get("era", "unknown")
+        base_avg = 0.0
+        if baseline:
+            base_avg = baseline.get(t["month"], {}).get(t["direction"], 0.0)
+        alpha = t["pnl"] - base_avg
+        era_trades.setdefault(era, []).append(alpha)
+        era_months.setdefault(era, set()).add(t["month"])
+
+    result: Dict[str, Dict[str, float]] = {}
+    for era, alphas in era_trades.items():
+        n = len(alphas)
+        alpha_mean = sum(alphas) / n if n else 0.0
+        if n >= 2:
+            var = sum((a - alpha_mean) ** 2 for a in alphas) / (n - 1)
+            std = math.sqrt(var) if var > 0 else 0.0
+            t_stat = (alpha_mean / (std / math.sqrt(n))) if std > 1e-12 else 0.0
+        else:
+            t_stat = 0.0
+        result[era] = {
+            "alpha_t_stat": t_stat,
+            "n_trades": n,
+            "alpha_mean": alpha_mean,
+            "n_months": len(era_months.get(era, set())),
+        }
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Full evaluation
 # ---------------------------------------------------------------------------
+
+def compute_per_era_pnl(
+    trades: List[Dict[str, Any]],
+) -> Dict[str, Dict[str, float]]:
+    """Compute per-era raw PnL statistics (not alpha-detrended).
+
+    Returns {era: {avg_pnl, n_trades, total_pnl, win_rate}}.
+    """
+    era_trades: Dict[str, List[float]] = {}
+    for t in trades:
+        era = t.get("era", "unknown")
+        era_trades.setdefault(era, []).append(t["pnl"])
+
+    result: Dict[str, Dict[str, float]] = {}
+    for era, pnls in era_trades.items():
+        n = len(pnls)
+        total = sum(pnls)
+        wins = sum(1 for p in pnls if p > 0)
+        result[era] = {
+            "avg_pnl": total / n if n else 0.0,
+            "n_trades": n,
+            "total_pnl": total,
+            "win_rate": wins / n if n else 0.0,
+        }
+    return result
+
 
 def evaluate_strategy(
     strategy: HybridStrategy,
@@ -628,6 +703,10 @@ def evaluate_strategy(
     alpha_level: float,
     n_total_tests: int,
     baseline: Dict[str, Dict[str, float]] | None = None,
+    min_era_t_stat: float = 0.0,
+    min_era_trades: int = 10,
+    min_positive_eras_pct: float = 0.5,
+    fitness_mode: str = "alpha",  # "alpha" (v3) or "conviction" (v4)
 ) -> Dict[str, Any]:
     trades = generate_trades(strategy, data_by_coin, hold_bars)
     pnls = [t["pnl"] for t in trades]
@@ -704,31 +783,106 @@ def evaluate_strategy(
         alpha_mean = alpha_per_trade[0] if alpha_per_trade else 0.0
         alpha_t_stat = 0.0
 
-    # Validity
-    valid = (
-        total_trades >= min_total_trades
-        and mm["avg_trades_per_month"] >= min_trades_per_month
-        and mm["pct_positive_alpha_months"] >= min_positive_months_pct
-        and mm["worst_alpha_month"] >= max_worst_month
-        and hit_rate <= 0.05            # rule fires on <5% of bars
-        and trigger_hit_rate <= 0.30    # trigger alone fires <30%
-        and alpha_t_stat > 2.0          # statistically significant alpha
-        and alpha_mean > 0
-    )
+    # Win rate
+    win_rate = sum(1 for p in pnls if p > 0) / total_trades if total_trades else 0.0
 
-    # Fitness = alpha t-statistic. One number.
-    if valid:
-        fitness = alpha_t_stat
+    # Per-era alpha
+    per_era = compute_per_era_alpha(trades, baseline)
+    n_eras = len(per_era)
+    n_positive_eras = sum(1 for v in per_era.values() if v["alpha_t_stat"] > min_era_t_stat)
+    min_era_n = min((v["n_trades"] for v in per_era.values()), default=0)
+    era_breadth = n_positive_eras / n_eras if n_eras > 0 else 0.0
+
+    # Per-era raw PnL (for conviction mode)
+    per_era_pnl = compute_per_era_pnl(trades)
+    n_positive_pnl_eras = sum(1 for v in per_era_pnl.values() if v["avg_pnl"] > 0)
+    min_era_avg_pnl = min((v["avg_pnl"] for v in per_era_pnl.values()), default=0.0)
+
+    if fitness_mode == "conviction":
+        # ── Conviction fitness (v4): optimizes for high PnL, high WR, all years positive ──
+        valid = (
+            total_trades >= min_total_trades
+            and hit_rate <= 0.05
+            and trigger_hit_rate <= 0.30
+            and avg_pnl > 0
+            and n_positive_pnl_eras >= n_eras  # ALL eras must have positive PnL
+            and min_era_n >= min_era_trades
+            and win_rate > 0.50
+        )
+        if valid:
+            # Core: worst year avg PnL
+            fitness = min_era_avg_pnl
+            # WR bonus: capped at 1.3x to prevent WR-chasing with tiny samples
+            if win_rate > 0.50:
+                fitness *= min(1.3, win_rate / 0.60)
+            # Conviction bonus: reward high avg PnL (log scale)
+            if avg_pnl > 0.5:
+                fitness *= (1.0 + math.log2(avg_pnl + 1))
+            # Selectivity: prefer 50-200 trades/year over 500+
+            trades_per_era = total_trades / n_eras if n_eras > 0 else total_trades
+            if trades_per_era <= 200:
+                fitness *= 1.2
+            elif trades_per_era > 500:
+                fitness *= 0.6
+            # Complexity penalty: fewer conditions = better (-3% per condition)
+            fitness *= max(0.5, 1.0 - complexity * 0.03)
+            # Min trades per era: 25+ is more trustworthy than 10
+            min_era_trades_actual = min((v["n_trades"] for v in per_era_pnl.values()), default=0)
+            if min_era_trades_actual >= 25:
+                fitness *= 1.3  # robust sample
+            elif min_era_trades_actual < 15:
+                fitness *= 0.7  # suspicious
+        else:
+            # Gradient toward validity
+            fitness = -100.0
+            if total_trades > 0:
+                fitness += min(10.0, total_trades / min_total_trades * 10.0)
+            if avg_pnl > 0:
+                fitness += min(15.0, avg_pnl * 5.0)
+            if win_rate > 0.40:
+                fitness += min(10.0, (win_rate - 0.40) * 50.0)
+            # Per-era PnL gradient
+            if n_eras > 0:
+                fitness += min(10.0, n_positive_pnl_eras * 3.0)
+                fitness -= sum(1 for v in per_era_pnl.values() if v["n_trades"] == 0) * 5.0
+            fitness -= max(0.0, hit_rate - 0.05) * 500.0
+            fitness -= max(0.0, trigger_hit_rate - 0.30) * 100.0
     else:
-        # Gradient toward validity
-        fitness = -100.0
-        if total_trades > 0:
-            fitness += min(10.0, total_trades / min_total_trades * 10.0)
-        if alpha_t_stat > 0:
-            fitness += min(10.0, alpha_t_stat * 3.0)
-        # Penalties
-        fitness -= max(0.0, hit_rate - 0.05) * 500.0
-        fitness -= max(0.0, trigger_hit_rate - 0.30) * 100.0
+        # ── Alpha fitness (v3): optimizes for statistical significance ──
+        valid = (
+            total_trades >= min_total_trades
+            and mm["avg_trades_per_month"] >= min_trades_per_month
+            and mm["pct_positive_alpha_months"] >= min_positive_months_pct
+            and mm["worst_alpha_month"] >= max_worst_month
+            and hit_rate <= 0.05
+            and trigger_hit_rate <= 0.30
+            and alpha_t_stat > 2.0
+            and alpha_mean > 0
+            and n_positive_eras >= math.ceil(n_eras * min_positive_eras_pct)
+            and min_era_n >= min_era_trades
+        )
+        if valid:
+            era_t_values = [v["alpha_t_stat"] for v in per_era.values()]
+            if len(era_t_values) >= 2:
+                era_mean = sum(era_t_values) / len(era_t_values)
+                era_std = (sum((x - era_mean) ** 2 for x in era_t_values) / (len(era_t_values) - 1)) ** 0.5
+            else:
+                era_std = 0.0
+            sample_weight = math.log2(max(total_trades, 2)) / math.log2(500)
+            fitness = alpha_t_stat * era_breadth * sample_weight - 0.5 * era_std
+        else:
+            fitness = -100.0
+            if total_trades > 0:
+                fitness += min(10.0, total_trades / min_total_trades * 10.0)
+            if alpha_t_stat > 0:
+                fitness += min(10.0, alpha_t_stat * 3.0)
+            fitness -= max(0.0, hit_rate - 0.05) * 500.0
+            fitness -= max(0.0, trigger_hit_rate - 0.30) * 100.0
+            if n_eras > 0:
+                n_eras_with_trades = sum(1 for v in per_era.values() if v["n_trades"] > 0)
+                fitness += min(5.0, n_eras_with_trades * 1.5)
+                fitness += min(5.0, n_positive_eras * 2.0)
+                fitness -= (n_eras - n_eras_with_trades) * 5.0
 
     return {
         "fitness": fitness,
@@ -763,6 +917,17 @@ def evaluate_strategy(
         "median_alpha_month": mm["median_alpha_month"],
         "alpha_sharpe": mm["alpha_sharpe"],
         "avg_alpha": mm["avg_alpha"],
+        # Era metrics (v3)
+        "per_era": per_era,
+        "era_breadth": era_breadth,
+        "n_positive_eras": n_positive_eras,
+        "min_era_n_trades": min_era_n,
+        "n_eras": n_eras,
+        # v4 conviction metrics
+        "win_rate": win_rate,
+        "per_era_pnl": per_era_pnl,
+        "min_era_avg_pnl": min_era_avg_pnl,
+        "n_positive_pnl_eras": n_positive_pnl_eras,
     }
 
 
@@ -816,6 +981,10 @@ def evaluate_population(
     alpha_level: float,
     attr_name: str,
     baseline: Dict[str, Dict[str, float]] | None = None,
+    min_era_t_stat: float = 0.0,
+    min_era_trades: int = 10,
+    min_positive_eras_pct: float = 0.5,
+    fitness_mode: str = "alpha",
 ) -> None:
     n_total_tests = len(population)
     t0 = time.time()
@@ -827,8 +996,34 @@ def evaluate_population(
             min_positive_months_pct, max_worst_month,
             alpha_level, n_total_tests,
             baseline=baseline,
+            min_era_t_stat=min_era_t_stat,
+            min_era_trades=min_era_trades,
+            min_positive_eras_pct=min_positive_eras_pct,
+            fitness_mode=fitness_mode,
         )
         setattr(candidate, attr_name, metrics)
+
+    # Novelty penalty: if candidate's feature set matches the leader's, reduce fitness
+    # This prevents population from converging on one strategy
+    if fitness_mode == "conviction":
+        best_cand = max(population, key=lambda s: getattr(s, attr_name, {}).get("fitness", -9999))
+        best_features = set()
+        for level in [best_cand.regime, best_cand.filter, best_cand.trigger]:
+            for c in level.conditions:
+                best_features.add(c.feature)
+        for candidate in population:
+            if candidate is best_cand:
+                continue
+            cand_features = set()
+            for level in [candidate.regime, candidate.filter, candidate.trigger]:
+                for c in level.conditions:
+                    cand_features.add(c.feature)
+            if best_features and cand_features:
+                overlap = len(best_features & cand_features) / len(best_features | cand_features)
+                if overlap > 0.8:  # >80% same features = too similar
+                    m = getattr(candidate, attr_name)
+                    m["fitness"] *= 0.5
+                    m["novelty_penalty"] = True
 
     elapsed = time.time() - t0
     # Summary line
@@ -842,6 +1037,14 @@ def evaluate_population(
         f"trig={bm.get('trigger_hit_rate',0):.0%} at={bm.get('alpha_t_stat',0):.2f} "
         f"a/trade={bm.get('alpha_mean_per_trade',0):+.3f}%"
     )
+    if bm.get("per_era_pnl") and fitness_mode == "conviction":
+        era_parts = [f"{e}:pnl={v['avg_pnl']:+.2f}%({v['n_trades']}t,{v['win_rate']:.0%}WR)"
+                     for e, v in sorted(bm["per_era_pnl"].items())]
+        print(f"    eras: {' | '.join(era_parts)}")
+    elif bm.get("per_era"):
+        era_parts = [f"{e}:{v['alpha_t_stat']:.1f}({v['n_trades']})"
+                     for e, v in sorted(bm["per_era"].items())]
+        print(f"    eras: {' | '.join(era_parts)} breadth={bm.get('era_breadth',0):.0%}")
 
 
 # ---------------------------------------------------------------------------

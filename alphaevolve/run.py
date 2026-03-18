@@ -48,7 +48,12 @@ def parse_args():
     p.add_argument("--min-trades-per-month", type=float, default=3.0)
     p.add_argument("--min-positive-months-pct", type=float, default=0.60)
     p.add_argument("--max-worst-month", type=float, default=-10.0)
+    p.add_argument("--min-era-t-stat", type=float, default=0.0)
+    p.add_argument("--min-era-trades", type=int, default=10)
+    p.add_argument("--min-positive-eras-pct", type=float, default=0.5)
     p.add_argument("--alpha", type=float, default=0.05)
+    p.add_argument("--fitness-mode", choices=["alpha", "conviction"], default="alpha",
+                   help="alpha (v3: t-stat) or conviction (v4: min-year PnL * WR * conviction)")
     p.add_argument("--checkpoint-every", type=int, default=5)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--output", default="results/alphaevolve.json")
@@ -205,11 +210,20 @@ def main():
         "max_worst_month": args.max_worst_month, "alpha": args.alpha,
         "crossover_rate": args.crossover_rate, "seed": args.seed,
         "train_dirs": args.train_dirs, "test_dirs": args.test_dirs, "coins": coins,
+        "min_era_t_stat": args.min_era_t_stat, "min_era_trades": args.min_era_trades,
+        "min_positive_eras_pct": args.min_positive_eras_pct,
+        "fitness_mode": args.fitness_mode,
     }
-    print(f"AlphaEvolve (Islands) -- {datetime.now(timezone.utc).isoformat()}")
+    print(f"AlphaEvolve v3 (Era-Robust) -- {datetime.now(timezone.utc).isoformat()}")
     print(f"  {args.islands} islands x {args.island_size} = {total_pop} candidates")
     print(f"  Migration every {args.migration_interval} gen, {args.migration_count} migrants")
     print(f"  Hold: {args.hold_bars}h, min trades: {args.min_total_trades}")
+    if args.fitness_mode == "conviction":
+        print(f"  Fitness: CONVICTION (min_year_pnl * WR_bonus * conviction_bonus)")
+        print(f"  Rewards: high avg PnL, high WR, all years positive, <200 trades/year")
+    else:
+        print(f"  Fitness: ALPHA (alpha_t * era_breadth - 0.5*std)")
+    print(f"  Era: min_era_t>={args.min_era_t_stat}, min_n>={args.min_era_trades}")
 
     # Load data
     print(f"\nLoading data...")
@@ -239,6 +253,9 @@ def main():
         min_trades_per_month=args.min_trades_per_month,
         min_positive_months_pct=args.min_positive_months_pct,
         max_worst_month=args.max_worst_month, alpha_level=args.alpha,
+        min_era_t_stat=args.min_era_t_stat, min_era_trades=args.min_era_trades,
+        min_positive_eras_pct=args.min_positive_eras_pct,
+        fitness_mode=args.fitness_mode,
     )
 
     # Initialize islands
@@ -282,12 +299,23 @@ def main():
                 f"\ngen={gen:03d} elapsed={format_duration(elapsed)} gen_time={gen_time:.0f}s "
                 f"valid={total_valid}/{total_pop}"
             )
-            print(
-                f"  LEADER: fit={tm['fitness']:+.2f} v={'Y' if tm['valid'] else 'N'} "
-                f"n={tm['n_trades']} hit={tm.get('hit_rate',0):.1%} trig={tm.get('trigger_hit_rate',0):.0%} "
-                f"at={tm.get('alpha_t_stat',0):.2f} a/trade={tm.get('alpha_mean_per_trade',0):+.3f}%"
-            )
+            if args.fitness_mode == "conviction":
+                print(
+                    f"  LEADER: fit={tm['fitness']:+.2f} v={'Y' if tm['valid'] else 'N'} "
+                    f"n={tm['n_trades']} avg={tm.get('avg_pnl',0):+.2f}% WR={tm.get('win_rate',0):.0%} "
+                    f"hit={tm.get('hit_rate',0):.1%} minEra={tm.get('min_era_avg_pnl',0):+.2f}%"
+                )
+            else:
+                print(
+                    f"  LEADER: fit={tm['fitness']:+.2f} v={'Y' if tm['valid'] else 'N'} "
+                    f"n={tm['n_trades']} hit={tm.get('hit_rate',0):.1%} trig={tm.get('trigger_hit_rate',0):.0%} "
+                    f"at={tm.get('alpha_t_stat',0):.2f} a/trade={tm.get('alpha_mean_per_trade',0):+.3f}%"
+                )
             print(f"  TEXT: {strategy_to_text(leader)}")
+            if tm.get("per_era"):
+                era_parts = [f"{e}:{v['alpha_t_stat']:.1f}({v['n_trades']})"
+                             for e, v in sorted(tm["per_era"].items())]
+                print(f"  ERAS: {' | '.join(era_parts)} breadth={tm.get('era_breadth',0):.0%}")
 
             # Show top 3 global
             for rank, s in enumerate(all_candidates[:3], 1):
@@ -351,11 +379,19 @@ def main():
             f"n={tr['n_trades']} hit={tr.get('hit_rate',0):.1%} trig={tr.get('trigger_hit_rate',0):.0%} "
             f"at={tr.get('alpha_t_stat',0):.2f} a/trade={tr.get('alpha_mean_per_trade',0):+.3f}%"
         )
+        if tr.get("per_era"):
+            era_parts = [f"{e}:{v['alpha_t_stat']:.1f}({v['n_trades']})"
+                         for e, v in sorted(tr["per_era"].items())]
+            print(f"    train eras: {' | '.join(era_parts)} breadth={tr.get('era_breadth',0):.0%}")
         print(
             f"  TEST:  fit={te['fitness']:+.2f} v={'Y' if te['valid'] else 'N'} "
             f"n={te['n_trades']} hit={te.get('hit_rate',0):.1%} trig={te.get('trigger_hit_rate',0):.0%} "
             f"at={te.get('alpha_t_stat',0):.2f} a/trade={te.get('alpha_mean_per_trade',0):+.3f}%"
         )
+        if te.get("per_era"):
+            era_parts = [f"{e}:{v['alpha_t_stat']:.1f}({v['n_trades']})"
+                         for e, v in sorted(te["per_era"].items())]
+            print(f"    test eras: {' | '.join(era_parts)} breadth={te.get('era_breadth',0):.0%}")
         if te.get("direction_stats"):
             ds = te["direction_stats"]
             print(f"  DIR: L={ds['long_n']}({ds['long_avg']:+.2f}%) S={ds['short_n']}({ds['short_avg']:+.2f}%)")
